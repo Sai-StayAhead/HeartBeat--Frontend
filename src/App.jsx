@@ -40,27 +40,209 @@ function decodeJwtExpiryMs(token) {
   }
 }
 
+const AUTH_CHANNEL_NAME = "hb_auth_channel";
+const AUTH_SYNC_KEY = "hb_auth_logout_ping";
+const TOKEN_REUSE_MIN_REMAINING_MS = 30_000;
+const LOCK_BROADCAST_SETTLE_MS = 60;
+
+function getCsrfToken() {
+  try {
+    const match = document.cookie.match(/(?:^|;\s*)hb_csrf_token=([^;]*)/);
+    return match ? decodeURIComponent(match[1]) : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+let _inFlightCookieRefresh = null;
+let _latestBroadcastAuth = null;
+let _sharedAuthChannel = null;
+let _broadcastWaiters = [];
+
+function isBroadcastTokenReusable(entry, startedAt, nowMs = Date.now()) {
+  const token = entry?.data?.access_token;
+  if (!token || typeof entry.receivedAt !== "number" || entry.receivedAt < startedAt - 2000) {
+    return false;
+  }
+  const expMs = decodeJwtExpiryMs(token);
+  return typeof expMs === "number" && expMs - nowMs > TOKEN_REUSE_MIN_REMAINING_MS;
+}
+
+function _recordBroadcastToken(data, nowMs = Date.now()) {
+  if (!data?.access_token) return;
+  _latestBroadcastAuth = { data, receivedAt: nowMs };
+  const waiters = _broadcastWaiters;
+  _broadcastWaiters = [];
+  for (const wake of waiters) {
+    try { wake(); } catch (_) {}
+  }
+}
+
+function ensureSharedAuthChannel() {
+  try {
+    if (typeof BroadcastChannel === "undefined") return null;
+    if (!_sharedAuthChannel) {
+      _sharedAuthChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      const onMsg = (event) => {
+        const msg = event?.data;
+        if (!msg) return;
+        if (msg.type === "logout") {
+          _latestBroadcastAuth = null;
+        } else if (msg.type === "session" && msg.session?.token) {
+          _recordBroadcastToken({
+            access_token: msg.session.token,
+            role: msg.session.role,
+            client_id: msg.session.clientId,
+            email: msg.session.email,
+          });
+        } else if (msg.type === "tokens" && msg.accessToken) {
+          _recordBroadcastToken({
+            access_token: msg.accessToken,
+            role: msg.role,
+            client_id: msg.client_id !== undefined ? msg.client_id : msg.clientId,
+            email: msg.email,
+          });
+        }
+      };
+      if (typeof _sharedAuthChannel.addEventListener === "function") {
+        _sharedAuthChannel.addEventListener("message", onMsg);
+      } else {
+        _sharedAuthChannel.onmessage = onMsg;
+      }
+    }
+    return _sharedAuthChannel;
+  } catch (_) {
+    return null;
+  }
+}
+
+function broadcastAuthMessage(payload) {
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch (_) { /* ignore if BroadcastChannel unsupported */ }
+}
+
+function _waitForBroadcastUpdate(startedAt, timeoutMs = LOCK_BROADCAST_SETTLE_MS) {
+  if (isBroadcastTokenReusable(_latestBroadcastAuth, startedAt)) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      _broadcastWaiters = _broadcastWaiters.filter((fn) => fn !== done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    _broadcastWaiters.push(done);
+  });
+}
+
+function _resetAuthSyncForTests() {
+  _inFlightCookieRefresh = null;
+  _latestBroadcastAuth = null;
+  _broadcastWaiters = [];
+  if (_sharedAuthChannel) {
+    try { _sharedAuthChannel.close(); } catch (_) {}
+    _sharedAuthChannel = null;
+  }
+}
+
+async function refreshSessionViaCookie(baseUrl = "") {
+  if (_inFlightCookieRefresh) return _inFlightCookieRefresh;
+
+  ensureSharedAuthChannel();
+  const startedAt = Date.now();
+  const csrfBeforeLock = getCsrfToken();
+
+  const runRefresh = async () => {
+    if (isBroadcastTokenReusable(_latestBroadcastAuth, startedAt)) {
+      return _latestBroadcastAuth.data;
+    }
+
+    // If another tab rotated cookies while we waited on the lock, allow a brief
+    // bounded window for its BroadcastChannel message to arrive before fetching.
+    const csrfNow = getCsrfToken();
+    if (csrfNow && csrfBeforeLock && csrfNow !== csrfBeforeLock) {
+      await _waitForBroadcastUpdate(startedAt, LOCK_BROADCAST_SETTLE_MS);
+      if (isBroadcastTokenReusable(_latestBroadcastAuth, startedAt)) {
+        return _latestBroadcastAuth.data;
+      }
+    }
+
+    const headers = {
+      "Content-Type": "application/json",
+      "ngrok-skip-browser-warning": "true",
+    };
+    const csrf = getCsrfToken();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+
+    const res = await fetch(`${baseUrl || ""}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: "{}",
+    });
+    if (!res.ok) {
+      if (res.status === 401) _latestBroadcastAuth = null;
+      throw new Error(`refresh failed (${res.status})`);
+    }
+    const data = await res.json();
+    _recordBroadcastToken(data);
+    broadcastAuthMessage({
+      type: "tokens",
+      accessToken: data.access_token,
+      role: data.role,
+      client_id: data.client_id,
+      email: data.email,
+    });
+    return data;
+  };
+
+  _inFlightCookieRefresh = (async () => {
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      return await navigator.locks.request("hb_auth_refresh", runRefresh);
+    }
+    return await runRefresh();
+  })();
+
+  try {
+    return await _inFlightCookieRefresh;
+  } finally {
+    _inFlightCookieRefresh = null;
+  }
+}
+
+export {
+  AUTH_CHANNEL_NAME,
+  AUTH_SYNC_KEY,
+  decodeJwtExpiryMs,
+  getCsrfToken,
+  isBroadcastTokenReusable,
+  refreshSessionViaCookie,
+  broadcastAuthMessage,
+  ensureSharedAuthChannel,
+  _resetAuthSyncForTests,
+};
+
 /* Wraps fetch with the bearer token, and transparently handles token
-   expiry: on a 401 it refreshes the access token once (via the stored
-   refresh token) and retries the original request before giving up.
-   Concurrent 401s share a single in-flight refresh call. */
+   expiry: on a 401 it refreshes the access token once (via the HttpOnly
+   refresh cookie + CSRF header) and retries the original request before
+   giving up. Concurrent 401s share a single in-flight refresh call. */
 function useApi(baseUrl, session, onTokensRefreshed, onUnauthorized) {
   const refreshingRef = useRef(null);
 
   const doRefresh = useCallback(async () => {
     if (refreshingRef.current) return refreshingRef.current;
     refreshingRef.current = (async () => {
-      const res = await fetch(`${baseUrl || ""}/auth/refresh`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "ngrok-skip-browser-warning": "true",
-        },
-        body: JSON.stringify({ refresh_token: session?.refreshToken }),
-      });
-      if (!res.ok) throw new Error("refresh failed");
-      const data = await res.json();
-      onTokensRefreshed(data.access_token, data.refresh_token);
+      const data = await refreshSessionViaCookie(baseUrl);
+      onTokensRefreshed(data.access_token, data);
       return data.access_token;
     })();
     try {
@@ -68,7 +250,7 @@ function useApi(baseUrl, session, onTokensRefreshed, onUnauthorized) {
     } finally {
       refreshingRef.current = null;
     }
-  }, [baseUrl, session?.refreshToken, onTokensRefreshed]);
+  }, [baseUrl, onTokensRefreshed]);
 
   const request = useCallback(
     async (path, options = {}, token, isRetry = false) => {
@@ -91,7 +273,7 @@ function useApi(baseUrl, session, onTokensRefreshed, onUnauthorized) {
         try { body = await res.json(); } catch (_) { /* no body */ }
       }
 
-      if (res.status === 401 && !isRetry && session.refreshToken) {
+      if (res.status === 401 && !isRetry) {
         try {
           const newToken = await doRefresh();
           return request(path, options, newToken, true);   // one silent retry
@@ -116,7 +298,7 @@ function useApi(baseUrl, session, onTokensRefreshed, onUnauthorized) {
       }
       return body;
     },
-    [baseUrl, session.refreshToken, doRefresh, onUnauthorized]
+    [baseUrl, doRefresh, onUnauthorized]
   );
 
   const boundApi = useCallback((path, options = {}) => request(path, options, session.token), [request, session.token]);
@@ -1004,6 +1186,7 @@ function LoginScreen({ onLogin, sessionMessage, theme, toggleTheme }) {
     try {
       const res = await fetch("/auth/login", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           "ngrok-skip-browser-warning": "true",
@@ -1046,10 +1229,9 @@ function LoginScreen({ onLogin, sessionMessage, theme, toggleTheme }) {
       onLogin({
         baseUrl: window.location.origin,
         token: data.access_token,
-        refreshToken: data.refresh_token,
         role: data.role,
         clientId: data.client_id,
-        email,
+        email: data.email || email,
       });
     } catch (err) {
       // Don't show "Unexpected end of JSON input" to user
@@ -1711,33 +1893,44 @@ function BotRunStatusActions({
   );
 }
 
-function ClientBotDetailModal({ api, client, isAdmin = false, isSuperAdmin = false, onStatusUpdated, onClose }) {
+function ClientBotDetailModal({ api, client = null, department = null, timezone = null, isAdmin = false, isSuperAdmin = false, onStatusUpdated, onClose }) {
   const [bots, setBots] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       setLoading(true);
       setError("");
       try {
-        const res = await api(`/dashboard/running-bots?client_id=${client.client_id}`);
-        setBots(res || []);
+        const params = new URLSearchParams();
+        if (client?.client_id != null) params.set("client_id", client.client_id);
+        if (department) params.set("department", department);
+        if (timezone) params.set("timezone", timezone);
+        const qs = params.toString();
+        const res = await api(`/dashboard/running-bots${qs ? `?${qs}` : ""}`);
+        if (!cancelled) setBots(res || []);
       } catch (err) {
-        setError(err.message);
+        if (!cancelled) setError(err.message);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, [api, client.client_id]);
+    return () => { cancelled = true; };
+  }, [api, client?.client_id, department, timezone]);
+
+  const modalTitle = client?.client_name
+    ? `${client.client_name} — running bots`
+    : "Currently running bots";
 
   return (
-    <Modal title={`${client.client_name} — running bots`} onClose={onClose} width={520}>
+    <Modal title={modalTitle} onClose={onClose} width={540}>
       <ErrorBanner message={error} onDismiss={() => setError("")} />
       {loading && <div style={{ color: "var(--text-dim)", fontSize: 13, padding: "10px 0" }}>Loading…</div>}
       {!loading && bots.length === 0 && (
         <div style={{ color: "var(--text-dim)", fontSize: 13, padding: "10px 0" }}>
-          No bots currently running for this client.
+          {client?.client_name ? "No bots currently running for this client." : "No bots currently running."}
         </div>
       )}
       <div className="hb-scroll" style={{ maxHeight: 360, overflowY: "auto" }}>
@@ -1749,7 +1942,11 @@ function ClientBotDetailModal({ api, client, isAdmin = false, isSuperAdmin = fal
             <StatusDot status="Started" />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500 }}>{b.bot_name}</div>
-              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Started {timeAgo(b.start_time)}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
+                {!client?.client_name && b.client_name ? `${b.client_name} · ` : ""}
+                {b.department ? `${b.department} · ` : ""}
+                Started {timeAgo(b.start_time)}
+              </div>
             </div>
             <Badge tone="warning">Running</Badge>
             {isSuperAdmin && (
@@ -1822,25 +2019,54 @@ function ClientCountChip({ client, index, onClick }) {
 /* Shows only clients that currently have at least one bot running —
    the whole point of the strip is "who's active right now", so idle
    clients (running_count === 0) are filtered out rather than listed. */
-function ClientActivityStrip({ api, isAdmin = false, isSuperAdmin = false, onStatusUpdated }) {
+function ClientActivityStrip({
+  api,
+  clientId = null,
+  department = null,
+  timezone = DEFAULT_DISPLAY_TIMEZONE,
+  liveEvents = [],
+  wsConnected = false,
+  isAdmin = false,
+  isSuperAdmin = false,
+  onStatusUpdated,
+}) {
   const [clients, setClients] = useState([]);
   const [error, setError] = useState("");
   const [detailClient, setDetailClient] = useState(null);
+  const prevWsRef = useRef(wsConnected);
+  const latestEventKey = liveEvents[0]?._eventSeq ?? liveEvents[0]?._receivedAt ?? 0;
 
   const load = useCallback(async () => {
     try {
-      const res = await api("/dashboard/client-activity");
+      const params = new URLSearchParams();
+      if (clientId != null) params.set("client_id", clientId);
+      if (department) params.set("department", department);
+      if (timezone) params.set("timezone", timezone);
+      const qs = params.toString();
+      const res = await api(`/dashboard/client-activity${qs ? `?${qs}` : ""}`);
       setClients(res || []);
+      setError("");
     } catch (err) {
       setError(err.message);
     }
-  }, [api]);
+  }, [api, clientId, department, timezone]);
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 8000); // keep counts fresh without needing a websocket event
+    const id = setInterval(load, 8000); // keep counts fresh as fallback
     return () => clearInterval(id);
   }, [load]);
+
+  useEffect(() => {
+    if (latestEventKey) load();
+  }, [latestEventKey, load]);
+
+  useEffect(() => {
+    if (!prevWsRef.current && wsConnected) {
+      load();
+    }
+    prevWsRef.current = wsConnected;
+  }, [wsConnected, load]);
 
   const runningClients = clients.filter((c) => (c.running_count ?? 0) > 0);
 
@@ -1865,6 +2091,8 @@ function ClientActivityStrip({ api, isAdmin = false, isSuperAdmin = false, onSta
         <ClientBotDetailModal
           api={api}
           client={detailClient}
+          department={department}
+          timezone={timezone}
           isAdmin={isAdmin}
           isSuperAdmin={isSuperAdmin}
           onStatusUpdated={() => {
@@ -1942,10 +2170,18 @@ function ExecutionPulse({ wsConnected, statusSummary, runningCount }) {
   );
 }
 
-function DashboardMetric({ icon: Icon, label, value, tone = "accent", note, pulse = false }) {
+function DashboardMetric({ icon: Icon, label, value, tone = "accent", note, pulse = false, onClick, title }) {
   const toneColor = tone === "success" ? "var(--success)" : tone === "danger" ? "var(--danger)" : tone === "warning" ? "var(--warning)" : "var(--accent)";
   return (
-    <div className={`hb-dash-metric hb-dash-metric-${tone}${pulse ? " is-live" : ""}`}>
+    <div
+      className={`hb-dash-metric hb-dash-metric-${tone}${pulse ? " is-live" : ""}`}
+      onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      title={title}
+      onKeyDown={onClick ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } } : undefined}
+      style={onClick ? { cursor: "pointer" } : undefined}
+    >
       <div className="hb-dash-metric-top">
         <span className="hb-metric-icon" style={{ color: toneColor }}><Icon size={16} /></span>
         <span className="hb-eyebrow">{label}</span>
@@ -2686,6 +2922,7 @@ function DashboardView({ api, wsConnected, liveEvents, isAdmin, isSuperAdmin = f
   const [recentDateFilter, setRecentDateFilter] = useState("today");
   const [customRunDate, setCustomRunDate] = useState("");
   const [selectedRunLog, setSelectedRunLog] = useState(null);
+  const [runningModalOpen, setRunningModalOpen] = useState(false);
   const [historyExpanded, setHistoryExpanded] = useState(true);
   const [period, setPeriod] = useState("day");
 
@@ -2757,8 +2994,17 @@ function DashboardView({ api, wsConnected, liveEvents, isAdmin, isSuperAdmin = f
     }
   }, [api, buildQs, period]);
 
+  const latestEventKey = liveEvents[0]?._eventSeq ?? liveEvents[0]?._receivedAt ?? 0;
+  const prevWsConnectedRef = useRef(wsConnected);
+
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { if (liveEvents.length) load(); }, [liveEvents.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (latestEventKey) load(); }, [latestEventKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!prevWsConnectedRef.current && wsConnected) {
+      load();
+    }
+    prevWsConnectedRef.current = wsConnected;
+  }, [wsConnected, load]);
 
   const todayStr = useMemo(() => getTodayStr(activeTimezone), [activeTimezone]);
   const yesterdayStr = useMemo(() => getYesterdayStr(activeTimezone), [activeTimezone]);
@@ -2995,13 +3241,34 @@ function DashboardView({ api, wsConnected, liveEvents, isAdmin, isSuperAdmin = f
         </div>
       </section>
 
-      {isAdmin && <ClientActivityStrip api={api} isAdmin={isAdmin} isSuperAdmin={effectiveSuperAdmin} onStatusUpdated={load} />}
+      {isAdmin && (
+        <ClientActivityStrip
+          api={api}
+          clientId={clientId}
+          department={department}
+          timezone={activeTimezone}
+          liveEvents={liveEvents}
+          wsConnected={wsConnected}
+          isAdmin={isAdmin}
+          isSuperAdmin={effectiveSuperAdmin}
+          onStatusUpdated={load}
+        />
+      )}
 
       <section className="hb-today-section">
         <div className="hb-section-rule"><div className="hb-eyebrow">Today's run summary</div><span className="hb-section-date">{new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: activeTimezone }).format(new Date())}</span></div>
         <div className="hb-today-grid">
           <DashboardMetric icon={Activity} label="Total runs" value={todayRuns} tone="accent" note={runsPctChange != null ? `${runsPctChange >= 0 ? "+" : ""}${runsPctChange}% vs yesterday` : "Today's execution volume"} />
-          <DashboardMetric icon={Clock} label="Running now" value={summary?.running_bots ?? "—"} tone="warning" note="Active executions" pulse={Number(summary?.running_bots || 0) > 0} />
+          <DashboardMetric
+            icon={Clock}
+            label="Running now"
+            value={summary?.running_bots ?? "—"}
+            tone="warning"
+            note="Click to inspect running bots"
+            pulse={Number(summary?.running_bots || 0) > 0}
+            onClick={() => setRunningModalOpen(true)}
+            title="Click to inspect currently running bots"
+          />
           <DashboardMetric icon={CheckCircle2} label="Success" value={todaySuccess} tone="success" note="Completed successfully" />
           <DashboardMetric icon={XCircle} label="Failed" value={todayFailed} tone="danger" note="Requires attention" pulse={todayFailed > 0} />
           <div className="hb-today-hours-card">
@@ -3207,6 +3474,26 @@ function DashboardView({ api, wsConnected, liveEvents, isAdmin, isSuperAdmin = f
           isSuperAdmin={effectiveSuperAdmin}
           onStatusUpdated={() => load()}
           onClose={() => setSelectedRunLog(null)}
+        />
+      )}
+
+      {runningModalOpen && (
+        <ClientBotDetailModal
+          api={api}
+          client={
+            isAdmin && clientId
+              ? {
+                  client_id: clientId,
+                  client_name: clientOptions.find((c) => String(c.value) === String(clientId))?.label || "Selected Client",
+                }
+              : null
+          }
+          department={department}
+          timezone={activeTimezone}
+          isAdmin={isAdmin}
+          isSuperAdmin={effectiveSuperAdmin}
+          onStatusUpdated={() => load()}
+          onClose={() => setRunningModalOpen(false)}
         />
       )}
 
@@ -4187,7 +4474,7 @@ function MessagesView({ api, role, session, liveEvents }) {
   }, [liveEvents, activeThreadId, loadThread, loadThreads]);
 
   useEffect(() => {
-    if (!isAdmin) return;
+    if (!isPrimaryAdmin) return;
     (async () => {
       try {
         const res = await api("/clients/");
@@ -4206,7 +4493,7 @@ function MessagesView({ api, role, session, liveEvents }) {
         setError(err.message || "Failed to load clients.");
       }
     })();
-  }, [api, isAdmin]);
+  }, [api, isPrimaryAdmin]);
 
   // Keep the active client's timezone fresh
   useEffect(() => {
@@ -4272,6 +4559,10 @@ function MessagesView({ api, role, session, liveEvents }) {
         continue;
       }
 
+      if (!isPrimaryAdmin) {
+        continue;
+      }
+
       const id = Number(thread.client_id);
       const existing = map.get(id);
       const latestTime = new Date(thread.last_message_at || thread.updated_at || 0).getTime();
@@ -4311,9 +4602,9 @@ function MessagesView({ api, role, session, liveEvents }) {
       new Date(b.latest?.last_message_at || 0).getTime() - new Date(a.latest?.last_message_at || 0).getTime()
     );
 
-    // Return Internal Team at the top, then client conversations
-    return [internalConversation, ...clientConvs];
-  }, [isAdmin, threads, clientTimezones, session?.clientId]);
+    // Return Internal Team at the top, then client conversations (primary admin only)
+    return isPrimaryAdmin ? [internalConversation, ...clientConvs] : [internalConversation];
+  }, [isAdmin, isPrimaryAdmin, threads, clientTimezones, session?.clientId]);
 
   const filteredConversations = useMemo(() => {
     let list = conversations;
@@ -4633,7 +4924,7 @@ function MessagesView({ api, role, session, liveEvents }) {
               <Search size={14} />
               <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search" />
             </div>
-            {isAdmin && (
+            {isPrimaryAdmin && (
               <div className="hb-chat-category-tabs">
                 <button
                   type="button"
@@ -4708,7 +4999,7 @@ function MessagesView({ api, role, session, liveEvents }) {
               <select value="" onChange={(e) => startNewChat(e.target.value)} className="hb-control">
                 <option value="">＋ New conversation</option>
                 <option value="internal">👥 Internal Team Chat</option>
-                {clients.length > 0 && (
+                {isPrimaryAdmin && clients.length > 0 && (
                   <optgroup label="Client Chats">
                     {clients.map((c) => <option key={c.client_id} value={c.client_id}>{c.client_name}</option>)}
                   </optgroup>
@@ -4750,7 +5041,7 @@ function MessagesView({ api, role, session, liveEvents }) {
                   <div className="hb-chat-welcome">
                     <div className="hb-message-empty-icon"><MessageSquare size={20} /></div>
                     <strong>Start the conversation</strong>
-                    <span>{activeClientId === "internal" ? "Send a message to your internal admin team." : (isAdmin ? "Send a friendly message to this client." : "Send a message to the StayAhead support team.")}</span>
+                    <span>{activeClientId === "internal" ? "Send a message to your internal admin team." : (isPrimaryAdmin ? "Send a friendly message to this client." : "Send a message to the StayAhead support team.")}</span>
                   </div>
                 ) : activeMessages.map((m) => {
                   const senderInfo = getSenderInfo(m, activeClientId === "internal", activeDisplayName, currentUserId);
@@ -4830,7 +5121,7 @@ function MessagesView({ api, role, session, liveEvents }) {
             <div className="hb-chat-welcome full">
               <div className="hb-chat-empty-hero"><MessageSquare size={22} /></div>
               <strong>{isAdmin ? "Select a chat" : "No messages yet"}</strong>
-              <span>{isAdmin ? "Choose a client from the left to start chatting." : "Your conversation with StayAhead will appear here."}</span>
+              <span>{isPrimaryAdmin ? "Choose a client from the left to start chatting." : (isAdmin ? "Select Internal Team from the left to start chatting." : "Your conversation with StayAhead will appear here.")}</span>
             </div>
           )}
         </section>
@@ -7012,7 +7303,7 @@ const NAV_ADMIN = [
 ];
 const NAV_CLIENT = [
   { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { key: "tickets", label: "Tickets", icon: ClipboardList },
+  { key: "tickets", label: "My Requests", icon: ClipboardList },
   { key: "contact", label: "Contact", icon: MessageSquare },
   { key: "reports", label: "Bot Reports", icon: FileBarChart },
   { key: "failures", label: "Failures", icon: AlertOctagon },
@@ -7169,8 +7460,8 @@ function AppShell({ session, onLogout, onSessionExpired, onTokensRefreshed, them
     try { return localStorage.getItem(SIDEBAR_KEY) === "1"; } catch (_) { return false; }
   });
   // Replace these 2 lines in AppShell:
-  const isSuperAdmin = role === "admin";
-  const isAnyAdmin = ["admin", "admin2", "admin3"].includes(role);
+  const isSuperAdmin = role === "admin" || role === "superadmin";
+  const isAnyAdmin = ["admin", "superadmin", "admin2", "admin3"].includes(role);
   const isAdmin = isAnyAdmin;
   const isTimezoneVisible = role === "admin" || role === "admin2";
 
@@ -7223,22 +7514,14 @@ function AppShell({ session, onLogout, onSessionExpired, onTokensRefreshed, them
     if (delay <= 0) return;
     const id = setTimeout(async () => {
       try {
-        const res = await fetch(`${baseUrl || ""}/auth/refresh`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "ngrok-skip-browser-warning": "true",
-          },
-          body: JSON.stringify({ refresh_token: session.refreshToken }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          onTokensRefreshed(data.access_token, data.refresh_token);
+        const data = await refreshSessionViaCookie(baseUrl);
+        if (data?.access_token) {
+          onTokensRefreshed(data.access_token, data);
         }
       } catch (_) { /* reactive refresh handles the next request */ }
     }, delay);
     return () => clearTimeout(id);
-  }, [token, session.refreshToken, baseUrl, onTokensRefreshed]);
+  }, [token, baseUrl, onTokensRefreshed]);
 
   useEffect(() => {
     if (!token) return;
@@ -7246,33 +7529,67 @@ function AppShell({ session, onLogout, onSessionExpired, onTokensRefreshed, them
     const host = (baseUrl && baseUrl.startsWith("http"))
       ? baseUrl.replace(/^https?:\/\//, "")
       : window.location.host;
-    const wsUrl = `${protocol}//${host}/ws?token=${encodeURIComponent(token)}`;
     let ws;
     let retryTimer;
     let closed = false;
     let attempt = 0;
 
-    const connect = () => {
+    const scheduleReconnect = () => {
       if (closed) return;
-      try { ws = new WebSocket(wsUrl); } catch (_) { setWsConnected(false); return; }
+      const delay = Math.min(1000 * 2 ** attempt, 15000);
+      attempt += 1;
+      retryTimer = setTimeout(connect, delay);
+    };
+
+    const connect = async () => {
+      if (closed) return;
+      let wsUrl;
+      try {
+        const res = await fetch(`${baseUrl || ""}/auth/ws-ticket`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "ngrok-skip-browser-warning": "true",
+          },
+        });
+        if (!res.ok) throw new Error(`ws-ticket failed (${res.status})`);
+        const ticketData = await res.json();
+        if (!ticketData?.ticket) throw new Error("missing ws ticket");
+        wsUrl = `${protocol}//${host}/ws?ticket=${encodeURIComponent(ticketData.ticket)}`;
+      } catch (_) {
+        setWsConnected(false);
+        scheduleReconnect();
+        return;
+      }
+
+      if (closed) return;
+      try { ws = new WebSocket(wsUrl); } catch (_) { setWsConnected(false); scheduleReconnect(); return; }
       ws.onopen = () => { attempt = 0; setWsConnected(true); };
       ws.onclose = () => {
         setWsConnected(false);
-        if (closed) return;
-        const delay = Math.min(1000 * 2 ** attempt, 15000);
-        attempt += 1;
-        retryTimer = setTimeout(connect, delay);
+        scheduleReconnect();
       };
       ws.onerror = () => { try { ws.close(); } catch (_) { } };
       ws.onmessage = (e) => {
         if (closed) return;
         try {
           const data = JSON.parse(e.data);
+          const isHiddenClientMessage =
+            (role === "admin2" || role === "admin3") &&
+            data.event === "new_message" &&
+            !data.is_internal &&
+            data.client_id != null;
+          if (isHiddenClientMessage) return;
           handleWebSocketSoundEvent(data, currentUserId);
           if (data.event === "new_message") {
             setUnreadMessages((prev) => prev + 1);
           }
-          if (data.event) setLiveEvents((prev) => [{ ...data, _receivedAt: Date.now() }, ...prev].slice(0, 50));
+          if (data.event) {
+            setLiveEvents((prev) => [
+              { ...data, _receivedAt: Date.now(), _eventSeq: (prev[0]?._eventSeq || 0) + 1 },
+              ...prev,
+            ].slice(0, 50));
+          }
         } catch (_) { /* ignore heartbeat/ping frames */ }
       };
     };
@@ -7617,6 +7934,7 @@ function AppShell({ session, onLogout, onSessionExpired, onTokensRefreshed, them
                 targetActionItem={targetActionItem}
                 onClearTargetActionItem={() => setTargetActionItem(null)}
                 liveEvents={liveEvents}
+                readOnly={!isSuperAdmin}
               />
             )}
             {view === "tickets" && !isAdmin && (
@@ -7680,53 +7998,153 @@ function AppShell({ session, onLogout, onSessionExpired, onTokensRefreshed, them
   );
 }
 /* ------------------------------------------------------------------ */
-/* Root                                                                 */
+/* Root (in-memory session + HttpOnly cookie refresh)                   */
 /* ------------------------------------------------------------------ */
-const SESSION_KEY = "heartbeat_session";
-const loadStoredSession = () => {
-  try {
-    const raw = localStorage.getItem(SESSION_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch (_) { return null; }
-};
+const LEGACY_SESSION_KEY = "heartbeat_session";
 
 export default function HeartBeatApp() {
-  const [session, setSession] = useState(loadStoredSession);
+  const [session, setSession] = useState(null);
+  const [bootstrapping, setBootstrapping] = useState(true);
   const [sessionMessage, setSessionMessage] = useState("");
   const { theme, toggleTheme } = useTheme();
 
+  // Purge any legacy localStorage session on load and attempt silent cookie bootstrap.
+  useEffect(() => {
+    try { localStorage.removeItem(LEGACY_SESSION_KEY); } catch (_) {}
+    let cancelled = false;
+    (async () => {
+      try {
+        // Only call /auth/refresh if a CSRF cookie is present (indicates active session cookie)
+        if (!getCsrfToken()) return;
+        const data = await refreshSessionViaCookie("");
+        if (!cancelled && data?.access_token) {
+          setSession({
+            baseUrl: window.location.origin,
+            token: data.access_token,
+            role: data.role,
+            clientId: data.client_id,
+            email: data.email || "",
+          });
+        }
+      } catch (_) {
+        // No valid session cookie; stay on LoginScreen.
+      } finally {
+        if (!cancelled) setBootstrapping(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   const handleLogin = (s) => {
-    localStorage.setItem(SESSION_KEY, JSON.stringify(s));
+    try { localStorage.removeItem(LEGACY_SESSION_KEY); } catch (_) {}
     setSessionMessage("");
     setSession(s);
+    _recordBroadcastToken({
+      access_token: s.token,
+      role: s.role,
+      client_id: s.clientId,
+      email: s.email,
+    });
+    broadcastAuthMessage({ type: "session", session: s });
   };
 
   const handleLogout = (message = "") => {
-    const rf = session?.refreshToken;
-    if (rf) {
-      try {
-        fetch("/auth/logout", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refresh_token: rf }),
-        }).catch(() => {});
-      } catch (err) {}
-    }
-    localStorage.removeItem(SESSION_KEY);
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        "ngrok-skip-browser-warning": "true",
+      };
+      const csrf = getCsrfToken();
+      if (csrf) headers["X-CSRF-Token"] = csrf;
+      fetch("/auth/logout", {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: "{}",
+      }).catch(() => {});
+    } catch (_) {}
+    try { localStorage.removeItem(LEGACY_SESSION_KEY); } catch (_) {}
+    _latestBroadcastAuth = null;
+    broadcastAuthMessage({ type: "logout" });
+    try {
+      localStorage.setItem(AUTH_SYNC_KEY, String(Date.now()));
+      setTimeout(() => { try { localStorage.removeItem(AUTH_SYNC_KEY); } catch (_) {} }, 100);
+    } catch (_) {}
     setSessionMessage(message);
     setSession(null);
   };
 
-  // Called whenever the access/refresh tokens are renewed — by the proactive
-  // pre-expiry timer in AppShell, or by useApi's reactive 401-retry path.
-  const handleTokensRefreshed = (accessToken, refreshToken) => {
+  // Synchronize in-memory access tokens and sign-outs across open tabs without writing secrets to localStorage.
+  useEffect(() => {
+    ensureSharedAuthChannel();
+    let ch = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.onmessage = (event) => {
+        const msg = event?.data;
+        if (!msg) return;
+        if (msg.type === "logout") {
+          _latestBroadcastAuth = null;
+          setSessionMessage("Your session was signed out in another tab.");
+          setSession(null);
+        } else if (msg.type === "session" && msg.session?.token) {
+          setSession(msg.session);
+        } else if (msg.type === "tokens" && msg.accessToken) {
+          setSession((prev) => (prev ? {
+            ...prev,
+            token: msg.accessToken,
+            role: msg.role ?? prev.role,
+            clientId: msg.clientId !== undefined ? msg.clientId : prev.clientId,
+            email: msg.email ?? prev.email,
+          } : prev));
+        }
+      };
+    }
+
+    const onStorage = (e) => {
+      if (e.key === AUTH_SYNC_KEY && e.newValue) {
+        _latestBroadcastAuth = null;
+        setSessionMessage("Your session was signed out in another tab.");
+        setSession(null);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      try { ch?.close(); } catch (_) {}
+    };
+  }, []);
+
+  // Called whenever the access token is renewed — by the proactive pre-expiry
+  // timer in AppShell, or by useApi's reactive 401-retry path.
+  const handleTokensRefreshed = useCallback((accessToken, tokenData) => {
     setSession((prev) => {
       if (!prev) return prev;
-      const next = { ...prev, token: accessToken, refreshToken };
-      localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+      const next = {
+        ...prev,
+        token: accessToken,
+        role: tokenData?.role ?? prev.role,
+        clientId: tokenData?.client_id !== undefined ? tokenData.client_id : prev.clientId,
+        email: tokenData?.email ?? prev.email,
+      };
       return next;
     });
-  };
+    broadcastAuthMessage({
+      type: "tokens",
+      accessToken,
+      role: tokenData?.role,
+      clientId: tokenData?.client_id,
+      email: tokenData?.email,
+    });
+  }, []);
+
+  if (bootstrapping) {
+    return (
+      <div className="hb-root" data-theme={theme} style={{ minHeight: "100vh", display: "grid", placeItems: "center" }}>
+        <Loader2 size={24} className="hb-spin" style={{ color: "var(--accent)" }} />
+      </div>
+    );
+  }
 
   if (!session) {
     return (
