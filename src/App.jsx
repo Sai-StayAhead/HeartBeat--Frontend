@@ -6076,7 +6076,7 @@ function CrudView({ api, canWrite, config, initialClientFilter = null, rowContex
         await api(basePath, { method: "POST", body: JSON.stringify(payload) });
       } else {
         await api(`${basePath}${modal.data[config.idField]}`, {
-          method: "PATCH", body: JSON.stringify(config.toUpdatePayload(formData)),
+          method: "PATCH", body: JSON.stringify(config.toUpdatePayload(formData, modal.data)),
         });
       }
       setModal(null);
@@ -7267,17 +7267,21 @@ const botConfig = {
     description: f.description || undefined,
     status: f.status || "Active",
   }),
-  toUpdatePayload: (f) => ({
-    bot_name: f.bot_name, email_identifier: f.email_identifier,
-    client_id: f.client_id ? Number(f.client_id) : undefined,
-    department: f.department,
-    owner: f.owner, automation_tool: f.automation_tool,
-    created_at: f.created_at || undefined,
-    transaction_batch_size: f.transaction_batch_size != null && f.transaction_batch_size !== "" ? Number(f.transaction_batch_size) : undefined,
-    transaction_batch_hours: f.transaction_batch_hours != null && f.transaction_batch_hours !== "" ? Number(f.transaction_batch_hours) : undefined,
-    description: f.description,
-    status: f.status,
-  }),
+  toUpdatePayload: (f, orig) => {
+    const nextDate = f.created_at ? String(f.created_at).split("T")[0] : "";
+    const origDate = orig?.created_at ? String(orig.created_at).split("T")[0] : "";
+    return {
+      bot_name: f.bot_name, email_identifier: f.email_identifier,
+      client_id: f.client_id ? Number(f.client_id) : undefined,
+      department: f.department,
+      owner: f.owner, automation_tool: f.automation_tool,
+      created_at: nextDate && nextDate !== origDate ? nextDate : undefined,
+      transaction_batch_size: f.transaction_batch_size != null && f.transaction_batch_size !== "" ? Number(f.transaction_batch_size) : undefined,
+      transaction_batch_hours: f.transaction_batch_hours != null && f.transaction_batch_hours !== "" ? Number(f.transaction_batch_hours) : undefined,
+      description: f.description,
+      status: f.status,
+    };
+  },
 };
 /* ------------------------------------------------------------------ */
 /* Shell (sidebar + topbar) — nav is role-aware:                       */
