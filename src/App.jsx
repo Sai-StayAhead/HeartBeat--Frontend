@@ -6932,7 +6932,7 @@ function BotDetailModal({ row, ctx, onClose }) {
 
   const clientName = ctx?.clients?.find((c) => c.client_id === currentRow.client_id)?.client_name || (currentRow.client_id ? `#${currentRow.client_id}` : "—");
   const createdDate = currentRow.created_at ? formatDate(currentRow.created_at, DEFAULT_DISPLAY_TIMEZONE) : "—";
-  const ageLabel = currentRow.age_days != null ? `${currentRow.age_days} day${currentRow.age_days === 1 ? "" : "s"}` : "—";
+  const ageLabel = currentRow.bot_age_human || (currentRow.age_days != null ? `${currentRow.age_days} day${currentRow.age_days === 1 ? "" : "s"}` : "—");
 
   const isRoleAdmin = ctx?.role === "admin" || ctx?.isSuperAdmin;
 
@@ -7118,23 +7118,22 @@ const botConfig = {
       ),
     },
     {
-      key: "email_identifier",
-      label: "Email Identifier",
-      minWidth: 160,
-      maxWidth: 220,
+      key: "bot_age_human",
+      label: "Bot Age",
+      minWidth: 110,
+      maxWidth: 160,
       render: (r) => (
         <span
-          title={r.email_identifier}
+          title={r.age_days != null ? `${r.age_days} day${r.age_days === 1 ? "" : "s"}` : undefined}
           style={{
             fontFamily: "var(--font-mono)",
             fontSize: 12.5,
-            display: "block",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
+            color: "var(--accent)",
+            fontWeight: 600,
             whiteSpace: "nowrap",
           }}
         >
-          {r.email_identifier}
+          {r.bot_age_human || "—"}
         </span>
       ),
     },
