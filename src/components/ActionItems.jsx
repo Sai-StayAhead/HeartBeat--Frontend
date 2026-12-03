@@ -1501,7 +1501,7 @@ function ActionItemDetailsModal({
 /* Root                                                                */
 /* ------------------------------------------------------------------ */
 
-export default function ActionItems({ api, targetActionItem, onClearTargetActionItem, clientMode = false, clientId = null, liveEvents = [] }) {
+export default function ActionItems({ api, targetActionItem, onClearTargetActionItem, clientMode = false, clientId = null, liveEvents = [], canDelete = false }) {
     const [reportDate, setReportDate] = useState(todayISO());
     const [report, setReport] = useState(null);
     const [clients, setClients] = useState([]);
@@ -2283,7 +2283,7 @@ export default function ActionItems({ api, targetActionItem, onClearTargetAction
                                         clientMode={clientMode}
                                         todayStr={todayStr}
                                         onEdit={openEdit}
-                                        onDelete={handleDelete}
+                                        onDelete={!clientMode && canDelete ? handleDelete : undefined}
                                         onViewDetails={openDetails}
                                     />
                                 ))}
@@ -2327,7 +2327,7 @@ export default function ActionItems({ api, targetActionItem, onClearTargetAction
                                             usersById={usersById}
                                             clientMode={clientMode}
                                             onEdit={openEdit}
-                                            onDelete={handleDelete}
+                                            onDelete={!clientMode && canDelete ? handleDelete : undefined}
                                             onViewDetails={openDetails}
                                         />
                                     ))

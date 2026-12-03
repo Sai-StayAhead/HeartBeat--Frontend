@@ -7937,7 +7937,7 @@ function AppShell({ session, onLogout, onSessionExpired, onTokensRefreshed, them
                 targetActionItem={targetActionItem}
                 onClearTargetActionItem={() => setTargetActionItem(null)}
                 liveEvents={liveEvents}
-                readOnly={!isSuperAdmin}
+                canDelete={isSuperAdmin}
               />
             )}
             {view === "tickets" && !isAdmin && (
